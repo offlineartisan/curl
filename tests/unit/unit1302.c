@@ -163,19 +163,47 @@ static CURLcode test_unit1302(const char *arg)
   }
 
   {
-    unsigned char binary[256];
+    unsigned char binary[300];
     size_t length;
     for(i = 0; i < sizeof(binary); i++)
-      binary[i] = (unsigned char)i;
+      binary[i] = (unsigned char)((i * 131 + 17) & 0xff);
     for(length = 1; length <= sizeof(binary); length++) {
       char *encoded;
+      char *urlencoded;
       unsigned char *decoded;
       size_t enclen;
+      size_t urllen;
       size_t declen;
+      size_t j;
       result = curlx_base64_encode(binary, length, &encoded, &enclen);
       abort_unless(result == CURLE_OK, "binary encoding failed");
       fail_unless(enclen == (length + 2) / 3 * 4, "wrong encoded size");
       fail_unless(!encoded[enclen], "encoded data is not terminated");
+
+      result = curlx_base64url_encode(binary, length, &urlencoded, &urllen);
+      abort_unless(result == CURLE_OK, "binary url encoding failed");
+      fail_unless(!urlencoded[urllen], "url encoded data is not terminated");
+      {
+        size_t unpadded = enclen;
+        while(unpadded && encoded[unpadded - 1] == '=')
+          unpadded--;
+        fail_unless(urllen == unpadded, "wrong url encoded size");
+        for(j = 0; j < urllen; j++) {
+          char expect = encoded[j];
+          if(expect == '+')
+            expect = '-';
+          else if(expect == '/')
+            expect = '_';
+          if(urlencoded[j] != expect) {
+            curl_mfprintf(stderr, "URL encode mismatch len=%zu pos=%zu\n",
+                          length, j);
+            unitfail++;
+            break;
+          }
+        }
+      }
+      curlx_free(urlencoded);
+
       result = curlx_base64_decode(encoded, &decoded, &declen);
       curlx_free(encoded);
       abort_unless(result == CURLE_OK, "binary decoding failed");
@@ -184,6 +212,88 @@ static CURLcode test_unit1302(const char *arg)
       fail_unless(!decoded[declen], "decoded data is not terminated");
       curlx_free(decoded);
     }
+  }
+
+  /* SIMD-length decode validation: every lane 0..127 and all byte values */
+  {
+    char buf[129];
+    size_t pos;
+    static const unsigned char badchars[] = { '!', '-', '_', ' ', 0x80, 0xff };
+    static const size_t probe_pos[] = {
+      0, 1, 15, 16, 31, 32, 47, 63, 95, 124, 127
+    };
+    unsigned int ch;
+    size_t p;
+
+    memset(buf, 'A', 128);
+    buf[128] = '\0';
+
+    for(pos = 0; pos < 128; pos++) {
+      for(p = 0; p < CURL_ARRAYSIZE(badchars); p++) {
+        unsigned char *decoded = NULL;
+        size_t dlen = 0;
+        buf[pos] = (char)badchars[p];
+        result = curlx_base64_decode(buf, &decoded, &dlen);
+        if(result != CURLE_BAD_CONTENT_ENCODING) {
+          curl_mfprintf(stderr, "Expected rejection for 0x%02x at pos %zu\n",
+                        badchars[p], pos);
+          unitfail++;
+        }
+        curlx_safefree(decoded);
+      }
+      if(pos < 126) {
+        unsigned char *decoded = NULL;
+        size_t dlen = 0;
+        buf[pos] = '=';
+        result = curlx_base64_decode(buf, &decoded, &dlen);
+        if(result != CURLE_BAD_CONTENT_ENCODING) {
+          curl_mfprintf(stderr, "Expected rejection for '=' at pos %zu\n",
+                        pos);
+          unitfail++;
+        }
+        curlx_safefree(decoded);
+      }
+      buf[pos] = 'A';
+    }
+
+    for(ch = 1; ch < 256; ch++) {
+      int valid = (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') ||
+                  ch == '+' || ch == '/';
+      for(p = 0; p < CURL_ARRAYSIZE(probe_pos); p++) {
+        unsigned char *decoded = NULL;
+        size_t dlen = 0;
+        int expect_ok;
+        pos = probe_pos[p];
+        expect_ok = valid || (ch == '=' && pos == 127);
+        buf[pos] = (char)ch;
+        result = curlx_base64_decode(buf, &decoded, &dlen);
+        if((result == CURLE_OK) != expect_ok) {
+          curl_mfprintf(stderr, "Byte 0x%02x at pos %zu: rc=%d expect_ok=%d\n",
+                        ch, pos, (int)result, expect_ok);
+          unitfail++;
+        }
+        curlx_safefree(decoded);
+        buf[pos] = 'A';
+      }
+    }
+  }
+
+  /* Non-zero unused padding bits remain accepted */
+  {
+    unsigned char *decoded = NULL;
+    size_t dlen = 0;
+    result = curlx_base64_decode("AB==", &decoded, &dlen);
+    fail_unless(result == CURLE_OK && dlen == 1 && decoded[0] == 0x00,
+                "non-zero pad bits AB==");
+    curlx_safefree(decoded);
+
+    result = curlx_base64_decode("TWF=", &decoded, &dlen);
+    fail_unless(result == CURLE_OK && dlen == 2 &&
+                decoded[0] == 'M' && decoded[1] == 'a',
+                "non-zero pad bits TWF=");
+    curlx_safefree(decoded);
   }
 
   for(i = 0; i < CURL_ARRAYSIZE(url); i++) {
